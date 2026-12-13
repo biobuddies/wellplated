@@ -1,5 +1,7 @@
 # shellcheck shell=bash
 
+# TODO alternate implementation using /proc/$$/cmdline for minimal Docker images
+# need to keep something like this for MacOS though
 shell=$(ps -p $$ -o 'comm=')
 [[ $shell == *bash ]] || cat <<EOD
 WARNING: includes.bash has only been tested with, and linted for, BASH. You are running $shell.
@@ -14,7 +16,9 @@ BASH_MAJOR_VERSION=$(echo "$BASH_VERSION" | sed -E 's/^([^.]+).+/\1/')
 OPSY=$(uname -s)
 export OPSY
 
-TF_PLUGIN_CACHE_DIR="$HOME/.terraform.d/plugin-cache"
+# Terraform documentation mentions ~/.terraform.d/plugin-cache but prioritizing
+# similarity to pre-commit and uv instead.
+TF_PLUGIN_CACHE_DIR=~/.cache/terraform
 export TF_PLUGIN_CACHE_DIR
 mkdir -p "$TF_PLUGIN_CACHE_DIR"
 
@@ -70,7 +74,7 @@ ASDF_PLUGINS='nodejs tenv uv'
 export ASDF_PLUGINS
 
 # Defined for all operating systems to support Linux containers from MacOS
-DEBS='bash bind9-host curl file fping git less procps tmux tree'
+DEBS='bash ca-certificates bind9-host curl file fping git less procps tmux tree'
 export DEBS
 
 # We should probably deprecate `PACKAGES` in favor of `DEBS` and `BRWS`.
@@ -88,15 +92,20 @@ alias ls='ls --color=auto'
 
 pathver() {
     : 'print PATH and VERsion; optionally assert version file matches'
-    source=$(type -p "$1")
-    if [[ -z $source ]]; then
-        source=$(type "$1")
+    # Use POSIX command -v/-V so this function can be copied into a ~/.zshrc,
+    # as in cases where zsh aliases `type` to `whence -v`,
+    # which prints "python is /path" instead of "/path"
+    source=$(command -v "$1")
+    if [[ $source != /* ]]; then # Not an absolute path (e.g. an alias or missing)
+        # We use 2>&1 because bash (unlike zsh) prints "not found" to stderr
+        source=$(command -V "$1" 2>&1)
     fi
     actual_version=$("$1" --version 2>&1 | gsed -En 's/(.+ )?(v?[0-9]+\.[0-9]+\.[^ ]+).*/\2/p')
     echo "$source $actual_version"
     if [[ -f $2 ]]; then
         expected_version=$(cat "$2")
-        if [[ $actual_version != "$expected_version" ]]; then
+        if [[ $actual_version != "$expected_version" &&
+            ${actual_version%.*} != "$expected_version" ]]; then
             echo "ERROR: $source version $actual_version does not match $2 $expected_version"
             return 1
         fi
@@ -138,8 +147,8 @@ a() {
         source .venv/bin/activate
         pathver python .python-version
     elif [[ -d conda ]]; then
-        # shellcheck disable=SC1091
-        source "$HOME/miniconda3/etc/profile.d/conda.sh"
+        # shellcheck disable=SC1090
+        source ~/miniconda3/etc/profile.d/conda.sh
         conda activate "$(basename "$PWD")"
         pathver python .python-version
     fi
@@ -147,20 +156,6 @@ a() {
     if [[ -f .nvmrc ]]; then
         pathver node .nvmrc
     fi
-}
-
-build_twine() {
-    : 'clean, BUILD, and upload python package with TWINE'
-    if [[ $(git describe --exact --tags) != v20* ]]; then
-        echo 'ERROR: Please tag in the gvcount or yucount format'
-        return 1
-    fi
-    if [[ $TWINE_USERNAME != '__token__' || -z $TWINE_PASSWORD ]]; then
-        echo 'ERROR: Please set TWINE_USERNAME=__token__ and TWINE_PASSWORD=...'
-        return 1
-    fi
-    [[ -d dist ]] || mkdir dist
-    rm -r dist && python -m build && twine upload dist/*
 }
 
 cona() {
@@ -215,86 +210,86 @@ dcu() {
     docker compose up "$@"
 }
 
+# https://adamj.eu/tech/2024/01/18/git-improve-diff-histogram/
+expected_git_configuration="
+advice.skippedCherryPicks=false Reduces noise when pull requests are squashed on the server side
+core.commentChar=; Allows # hash character to be used for Markdown headers
+diff.algorithm=histogram Diff better
+diff.colormoved=zebra Distinguishes moved lines from added and removed lines
+init.defaultBranch=main New standard value skips long explanation
+pull.rebase=true Always be rebasing
+push.default=current Use feature branches with \"GitHub Flow\"
+rebase.autosquash=true Act on \"fixup\!\" and \"squash\!\" commit title prefixes
+user.email=${INSH_EMAIL:-\$INSH_EMAIL} Inconsistency breaks reports like git shortlog
+user.name=${INSH_NAME:-\$INSH_NAME} Inconsistency breaks reports like git shortlog
+"
+
 devready() {
     : 'DEVelopment READYness check'
     if [[ $(command -v asdf) ]]; then
         grep -qE 'legacy_version_file.*=.*yes' ~/.asdfrc 2>/dev/null \
-            || echo 'WARNING: legacy_version_file != yes
+            || echo 'TODO: legacy_version_file = yes
 Files like .python-version will be ignored'
         local installed_asdf_plugins
         installed_asdf_plugins=$(asdf plugin list 2>/dev/null)
         for plugin in $ASDF_PLUGINS; do
             if [[ $installed_asdf_plugins != *$plugin* ]]; then
-                echo "WARNING: $plugin plugin for asdf not added"
+                echo "TODO: asdf plugin add $plugin"
             fi
         done
     else
-        echo 'WARNING: asdf not installed
+        echo 'TODO: install asdf
 asdf is a version manager for node, tenv (terraform, tofu), uv (python), and more'
     fi
 
-    [[ $(git config --global advice.skippedCherryPicks) == false ]] \
-        || echo 'WARNING: git advice.skippedCherryPicks != false
-This reduces noise when pull requests are squashed on the server side'
-    [[ $(git config --global core.commentChar) == ';' ]] \
-        || echo 'WARNING: git core.commentChar != ;
-This allows # hash character to be used for Markdown headers'
-    [[ $(git config --global diff.colormoved) == zebra ]] \
-        || echo 'WARNING: git diff.colormoved != zebra
-This distinguishes moved lines from added and removed lines'
-    [[ $(git config --global user.name) ]] \
-        || echo 'ERROR: git user.name missing
-Inconsistency breaks reports like git shortlog'
-    [[ $(git config --global user.email) ]] \
-        || echo 'ERROR: git user.email missing
-Inconsistency breaks reports like git shortlog'
-    [[ $(git config --global pull.rebase) == true ]] \
-        || echo 'WARNING: git pull.rebase != true
-Always be rebasing'
-    [[ $(git config --global push.default) == current ]] \
-        || echo 'WARNING: git push.default != current
-Use feature branches with "GitHub Flow"'
-    [[ $(git config --global rebase.autosquash) == true ]] \
-        || echo 'WARNING: git rebase.autosquash != true
-Act on "fixup!" and "squash!" commit title prefixes'
+    for line in $(
+        comm -13i <(git config --global --list | sort) <(echo "$expected_git_configuration" | cut -f 1 -d ' ')
+    ); do
+        echo -n "TODO: git config --global "
+        echo "$expected_git_configuration" | sed -n "/${line/=*/}/{s/=/ /; p;}"
+    done
+
     if [[ $OPSY == Darwin ]]; then
         if [[ $(command -v brew) ]]; then
             installed_brews="$(brew list)"
             for brew in $BRWS; do
                 if [[ $installed_brews != *$brew* ]]; then
-                    echo "WARNING: Homebrew package $brew not installed"
+                    echo "TODO: brew install $brew"
                 fi
             done
         else
-            echo WARNING: Homebrew not installed
+            echo ERROR: Homebrew not installed
         fi
         [[ $BASH_MAJOR_VERSION -gt 3 ]] \
-            || echo "WARNING: Very old BASH version $BASH_VERSION"
+            || echo "TODO: Upgrade bash beyond $BASH_VERSION"
         grep --fixed-strings --no-messages --quiet .DS_Store ~/.config/git/ignore \
-            || echo WARNING: .DS_Store files not globally git ignored
+            || echo TODO: git ignore .DS_Store files
         [[ $(defaults read NSGlobalDomain ApplePressAndHoldEnabled) == '0' ]] \
-            || echo WARNING: MacOS press and hold enabled
+            || echo TODO: Turn off MacOS press and hold
         [[ $(defaults read NSGlobalDomain NSAutomaticPeriodSubstitutionEnabled) == '0' ]] \
-            || echo WARNING: MacOS period substitution enabled
+            || echo TODO: Turn off MacOS period substitution
         [[ $(defaults read NSGlobalDomain NSAutomaticQuoteSubstitutionEnabled) == '0' ]] \
-            || echo WARNING: MacOS quote substitution enabled
+            || echo TODO: Turn off MacOS quote substitution
     elif [[ $OPSY == Linux ]]; then
+        [[ $USER == root ]] || type -p sudo >/dev/null \
+            || echo "ERROR: USER=$USER and sudo missing"
         installed_debs="$(dpkg-query -W --showformat='${Package}\n')"
         for deb in $DEBS; do
             if [[ $installed_debs != *$deb* ]]; then
-                echo "WARNING: $deb not installed"
+                echo "TODO: apt-get install $deb"
             fi
         done
     else
-        echo "WARNING: Unsupported operating system $OPSY"
+        echo "ERROR: Unsupported operating system $OPSY"
     fi
 }
 
 ups() {
     : 'Uv venv and Pip Sync and similar for npm'
-    [[ ! -f package-lock.json ]] || npm install --frozen-lockfile
+    [[ ! -f package-lock.json ]] || npm clean-install
     [[ -f requirements.txt ]] || return
-    uv venv && uv pip sync "$@" requirements.txt
+    # https://github.com/astral-sh/uv/pull/14309
+    uv venv --clear --no-progress && uv pip sync --no-progress "$@" requirements.txt
 }
 
 asdf_url=https://github.com/asdf-vm/asdf/releases/download/v0.16.7/asdf-v0.16.7-linux-amd64.tar.gz
@@ -321,19 +316,31 @@ forceready() {
         )"
         eval "$(/opt/homebrew/bin/brew shellenv)"
         # shellcheck disable=SC2086
-        brew install --quiet $BRWS
+        [[ -z ${BRWS-} ]] || brew install --quiet $BRWS
         [[ -f ~/.config/git/ignore ]] || curl --fail --show-error --silent --output ~/.config/git/ignore \
             https://raw.githubusercontent.com/github/gitignore/master/Global/macOS.gitignore
         defaults write NSGlobalDomain ApplePressAndHoldEnabled -bool false
         defaults write NSGlobalDomain NSAutomaticPeriodSubstitutionEnabled -bool false
         defaults write NSGlobalDomain NSAutomaticQuoteSubstitutionEnabled -bool false
     elif [[ $OPSY == Linux ]]; then
-        [[ $GITHUB_WORKSPACE ]] || sudo apt-get update
-        # shellcheck disable=SC2046,SC2086
-        sudo apt-get install --no-install-recommends --yes $([[ -z $GITHUB_WORKSPACE ]] || echo --dry-run) $DEBS
+        if [[ ${DEBS-} ]]; then
+            if [[ $USER == root ]]; then
+                apt-get update
+                # shellcheck disable=SC2046,SC2086
+                apt-get install --no-install-recommends --yes $DEBS
+            elif type -p sudo >/dev/null; then
+                sudo apt-get update
+                # shellcheck disable=SC2046,SC2086
+                sudo apt-get install --no-install-recommends --yes $DEBS
+            else
+                echo "ERROR: USER=$USER and sudo missing"
+                return 1
+            fi
+        fi
         [[ -x ~/.local/bin/asdf ]] || curl --fail --location --show-error --silent $asdf_url \
             | tar -xzC ~/.local/bin
         if ! asdf --version >/dev/null; then
+            echo ERROR: asdf installation failed
             echo "PATH=$PATH"
             return 1
         fi
@@ -354,28 +361,18 @@ forceready() {
     ! [[ -f .terraform-version ]] || tenv terraform install
     ! [[ -f .tofu-version ]] || tenv opentofu install
 
-    git config --global advice.skippedCherryPicks false
-    git config --global core.commentChar ';'
-    git config --global diff.colormoved zebra
-    if [[ $INSH_NAME ]]; then
-        git config --global user.name "$INSH_NAME"
-    elif [[ $GITHUB_WORKSPACE ]]; then
-        :
-    else
-        echo 'WARNING: Not setting user.name for git. Run:
+    # intentional word splitting
+    # shellcheck disable=SC2046
+    eval $(
+        echo "$expected_git_configuration" \
+            | sed -E '/\$/d; s/^([^=]+)=([^ ]+).*/git config --global \1 "\2"; /'
+    )
+    [[ ${INSH_NAME-} || ${GITHUB_WORKSPACE-} || $USER == root ]] \
+        || echo 'WARNING: Not setting git user.name. Run:
 export INSH_NAME="Your Name"; forceready'
-    fi
-    if [[ $INSH_EMAIL ]]; then
-        git config --global user.email "$INSH_EMAIL"
-    elif [[ $GITHUB_WORKSPACE ]]; then
-        :
-    else
-        echo 'WARNING: Not setting user.email for git. Run:
+    [[ ${INSH_EMAIL-} || ${GITHUB_WORKSPACE-} || $USER == root ]] \
+        || echo 'WARNING: Not setting git user.email. Run:
 export INSH_EMAIL=youremail@yourdomain.tld; forceready'
-    fi
-    git config --global pull.rebase true
-    git config --global push.default current
-    git config --global rebase.autosquash true
 
     asdf current
     # might be nice to show tofu, python, terraform, versions like calling pathver
@@ -402,8 +399,7 @@ functions() {
     echo -e "INSH_TRACE\t\tSet to 'off' to skip \`set -x\`"
     echo -e "INSH_NAME\t\tgit user.name"
     echo -e "INSH_EMAIL\t\tgit user.email"
-    echo -e "INSH_RELEASE_PREFIX\tSet to '-%G.%V.' for ISO year and week. Default is '-%Y.%U.'"
-    echo -e "INSH_TF\t\t\tSet to 'tofu' where appropriate. Default is 'terraform'"
+    echo -e "INSH_TF\t\t\tSet to 'terraform' to use it instead. Default is 'tofu'"
 }
 
 giha() {
@@ -419,7 +415,7 @@ gash() {
 hs() {
     : 'Helicopyter Synth'
     local cona="${1:-all}"
-    python -m helicopyter --format_with="${INSH_TF:-terraform}" "$cona"
+    python -m helicopyter --format_with="${INSH_TF:-tofu}" "$cona"
 }
 
 hta() {
@@ -434,15 +430,14 @@ hta() {
     shift 2
     hs "$cona" \
         && TF_VAR_giha=$(giha) TF_VAR_tabr=$(tabr) TF_WORKSPACE="$envi" \
-            ${INSH_TF:-terraform} -chdir="deploys/$cona/terraform" apply "$@"
+            ${INSH_TF:-tofu} -chdir="deploys/$cona/terraform" apply "$@"
 }
 
 hti() {
     : 'Helper for Terraform Init and synth'
     local cona="${1?:Please provide a code name as the first argument}"
     shift
-    ${INSH_TF:-terraform} -chdir="deploys/$cona/terraform" init "$@" \
-        && hs "$cona"
+    ${INSH_TF:-tofu} -chdir="deploys/$cona/terraform" init "$@"
 }
 
 htp() {
@@ -457,7 +452,7 @@ htp() {
     shift 2
     hs "$cona" \
         && TF_VAR_giha=$(giha) TF_VAR_tabr=$(tabr) TF_WORKSPACE="$envi" \
-            ${INSH_TF:-terraform} -chdir="deploys/$cona/terraform" plan "$@"
+            ${INSH_TF:-tofu} -chdir="deploys/$cona/terraform" plan "$@"
 }
 
 orgn() {
@@ -493,18 +488,6 @@ pcam() {
 pcm() {
     : 'run Pre-Commit on modified files including Manual stage hooks'
     pre-commit run --hook-stage manual "$@"
-}
-
-release() {
-    : 'create a github RELEASE, and optionally also run build and twine upload'
-    local prefix
-    prefix=$(date -u "+v${INSH_RELEASE_PREFIX:-%Y.%U.}")
-    git fetch --tags
-    local count
-    count=$(git tag --list "$prefix*" | gsed "s/$prefix//" | sort -r | head -1)
-    gh release create "$prefix$(printf '%02d' $((${count:-0} + 1)))" --generate-notes
-    git fetch --tags
-    [[ $* == build ]] && build_twine
 }
 
 summarize() {
